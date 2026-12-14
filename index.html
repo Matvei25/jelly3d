@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>желейка 3D — песочница</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #10161c; }
+  canvas { display: block; }
+  #hud {
+    position: fixed; left: 14px; top: 12px; color: #9fb4c2; font: 13px/1.45 system-ui, sans-serif;
+    text-shadow: 0 1px 2px #000a; pointer-events: none; user-select: none;
+  }
+  #hud b { color: #d8ecf5; font-weight: 600; }
+  #hud .k { color: #f0a353; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <b>желейки, 3D</b><br>
+  <span class="k">ЛКМ по желе</span> — схватить и бросить ·
+  <span class="k">ЛКМ по полу</span> — посадить новую<br>
+  <span class="k">ПКМ / перетаскивание фона</span> — вращать камеру ·
+  <span class="k">колесо</span> — зум ·
+  <span class="k">space</span> — подбросить всех ·
+  <span class="k">C</span> — оставить одну ·
+  <span class="k">M</span> — режим: песочница → война → сумо → техно → территория ·
+  <span class="k">R</span> — начать заново · <span class="k">1</span> мяч · <span class="k">2</span> куб · <span class="k">3</span> батут · <span class="k">T</span> случайная · <span class="k">X</span> убрать игрушки
+  <div id="status" style="margin-top:6px;font-size:14px"></div>
+</div>
+<script type="module" src="./jelly3d.js"></script>
+</body>
+</html>
