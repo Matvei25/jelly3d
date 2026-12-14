@@ -110,17 +110,20 @@ class Jelly {
       sheen: 0.4, sheenColor: new THREE.Color(0xffffff), flatShading: false,
     });
     this.mesh = new THREE.Mesh(geom, mat);
+    this.mat = mat;
     this.mesh.castShadow = true;
     this.mesh.receiveShadow = true;
     this.grab = -1;
     this.grabTarget = new THREE.Vector3();
     this.blink = 0;
     this.blinkTimer = 1.0 + Math.random() * 3.0;
-    this.hp = 4;
     this.alive = true;
-    this.hitCd = 0;
-    this.attackTimer = 0.6 + Math.random() * 1.2;
     this.hopTimer = 1.0 + Math.random() * 3.0;
+    this.up = new THREE.Vector3(0, 1, 0);   // «голова» в мировых координатах
+    this.headT = 0;                          // сколько секунд стоит на голове
+    this.slapCd = 0; this.flash = 0; this.slap = 0;
+    this.flips = 0; this.Rprev = null;
+    this.landT = -9; this.wasGrounded = true; this.jumpCd = 0; this.bhop = 0;
 
     // глаза: две вершины на передней верхней части меша
     this.eyeIdx = [this._nearestVertex(-0.30, 0.10, 0.95), this._nearestVertex(0.30, 0.10, 0.95)];
@@ -175,6 +178,11 @@ class Jelly {
 
   updateEyes(dt = 0, look = null) {
     const c = this.centroid();
+    // красная вспышка после наказания
+    if (this.flash > 0) {
+      this.flash = Math.max(0, this.flash - dt * 4);
+      this.mat.emissive.setRGB(0.9 * this.flash, 0.12 * this.flash, 0);
+    }
     // моргание
     this.blinkTimer -= dt;
     if (this.blinkTimer <= 0 && this.blink <= 0) {
@@ -311,6 +319,12 @@ class Jelly {
     return Math.sqrt(r2) * 0.8;
   }
 
+  grounded(eps = 0.06) {
+    let n = 0;
+    for (let i = 0; i < this.n; i++) if (this.pos[i * 3 + 1] < eps) n++;
+    return n >= 3;
+  }
+
   step(dt) {
     const { pos, vel, n } = this;
     // интегрирование
@@ -348,7 +362,17 @@ class Jelly {
       A[3] += py * rx; A[4] += py * ry; A[5] += py * rz;
       A[6] += pz * rx; A[7] += pz * ry; A[8] += pz * rz;
     }
-    const R = polar3(A);
+    let R = polar3(A);
+    // отражённое тело (det<0) = «вывернутое наизнанку»: цель-поворот не берём,
+    // держим прошлый нормальный поворот, пока форма не расправится
+    const detR = R[0] * (R[4] * R[8] - R[5] * R[7]) - R[1] * (R[3] * R[8] - R[5] * R[6]) + R[2] * (R[3] * R[7] - R[4] * R[6]);
+    if (detR < 0) {
+      this.flips = (this.flips || 0) + 1;
+      if (this.Rprev) R = this.Rprev;
+    } else {
+      this.Rprev = R.slice();
+    }
+    this.up.set(R[1], R[4], R[7]);   // R * (0,1,0) — куда смотрит верх колокола
 
     for (let i = 0; i < n; i++) {
       const k = i * 3;
@@ -486,10 +510,17 @@ let last = { x: 0, y: 0 };
 renderer.domElement.addEventListener('pointerdown', (ev) => {
   setPointer(ev);
   last = { x: ev.clientX, y: ev.clientY };
+  if (document.pointerLockElement === renderer.domElement) return;   // мышь захвачена — клики не для сцены
+  if (ev.button === 0 && mode === 'play' && firstPerson) {
+    orbiting = true;      // запасной вариант, если pointer lock не дадут
+    renderer.domElement.requestPointerLock();   // клик — захватить мышь и рулить взглядом
+    return;
+  }
   raycaster.setFromCamera(pointer, camera);
   const hit = raycaster.intersectObjects(jellies.map(j => j.mesh), false)[0];
   if (ev.button === 0 && hit) {
     const j = jellies.find(x => x.mesh === hit.object);
+    if (mode === 'play' && j === player) return;   // себя таскать нельзя
     // ближайшая вершина к точке попадания
     let best = 0, bd = Infinity;
     const p = hit.point;
@@ -525,10 +556,16 @@ renderer.domElement.addEventListener('pointermove', (ev) => {
     raycaster.ray.intersectPlane(dragPlane, tmp);
     if (tmp) dragging.grabTarget.copy(tmp);
   } else if (orbiting) {
-    orbit.theta -= (ev.clientX - last.x) * 0.005;
-    orbit.phi = Math.min(Math.max(orbit.phi - (ev.clientY - last.y) * 0.004, 0.35), 1.45);
-    last = { x: ev.clientX, y: ev.clientY };
-    updateCamera();
+    if (mode === 'play' && firstPerson && player) {
+      rotatePlayerY(player, -(ev.clientX - last.x) * 0.006);   // тянем вправо — поворачиваемся вправо
+      orbit.phi = Math.min(Math.max(orbit.phi - (ev.clientY - last.y) * 0.004, 0.7), 1.65);
+      last = { x: ev.clientX, y: ev.clientY };
+    } else {
+      orbit.theta -= (ev.clientX - last.x) * 0.005;
+      orbit.phi = Math.min(Math.max(orbit.phi - (ev.clientY - last.y) * 0.004, 0.35), (mode === 'play' && firstPerson) ? 1.68 : 1.45);
+      last = { x: ev.clientX, y: ev.clientY };
+      updateCamera();
+    }
   }
 });
 
@@ -537,18 +574,40 @@ addEventListener('pointerup', () => {
   orbiting = false;
 });
 
+// мышь в захвате (first person «за желейку»): движение мыши = поворот тела и наклон
+addEventListener('mousemove', (ev) => {
+  if (document.pointerLockElement !== renderer.domElement) return;
+  if (mode !== 'play' || !firstPerson || !player) return;
+  rotatePlayerY(player, -(ev.movementX || 0) * 0.0024);
+  orbit.phi = Math.min(Math.max(orbit.phi - (ev.movementY || 0) * 0.002, 0.7), 1.65);
+});
+document.addEventListener('pointerlockchange', () => { if (mode === 'play') updateHud(); });
+
 addEventListener('wheel', (ev) => {
   orbit.dist = Math.min(Math.max(orbit.dist + ev.deltaY * 0.006, 5), 26);
   updateCamera();
 }, { passive: true });
 
 addEventListener('keydown', (ev) => {
+  keys.add(ev.code);
   if (ev.code === 'Space') {
     ev.preventDefault();
-    for (const j of jellies) for (let i = 0; i < j.n; i++) j.vel[i * 3 + 1] += 7.5;
+    if (ev.repeat) return;
+    if (mode === 'play' && player) {
+      if (player.jumpCd <= 0) playerJump();
+    } else {
+      for (const j of jellies) if (j.grounded()) for (let i = 0; i < j.n; i++) j.vel[i * 3 + 1] += 7.5;
+    }
   } else if (ev.key === 'm' || ev.key === 'M') {
-    const next = MODES[(MODES.indexOf(mode) + 1) % MODES.length];
-    if (next === 'territory' || mode === 'territory') { restartRoundWith(next); } else setMode(next);
+    switchMode(MODES[(MODES.indexOf(mode) + 1) % MODES.length]);
+  } else if ((ev.key === 'v' || ev.key === 'V') && mode === 'play') {
+    firstPerson = !firstPerson;
+    if (!firstPerson && document.pointerLockElement) document.exitPointerLock();
+    applyView();
+    if (!firstPerson) orbit.dist = 6.5;
+    else orbit.phi = Math.max(orbit.phi, 1.45);
+    if (player && player.facing) orbit.theta = Math.atan2(-player.facing.x, -player.facing.z);
+    updateHud();
   } else if (ev.key === 'r' || ev.key === 'R') {
     restartRound();
   } else if (ev.key === '1') { addToy('ball', pointerWorldXZ().x, pointerWorldXZ().z); }
@@ -560,6 +619,9 @@ addEventListener('keydown', (ev) => {
     while (jellies.length > 1) { const j = jellies.pop(); scene.remove(j.mesh); scene.remove(j.eyeGroup); }
   }
 });
+
+addEventListener('keyup', (ev) => keys.delete(ev.code));
+addEventListener('blur', () => keys.clear());
 
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
@@ -584,34 +646,44 @@ function resolve() {
       for (let i = 0; i < B.n; i++) { B.pos[i * 3] += d.x * push; B.pos[i * 3 + 1] += d.y * push; B.pos[i * 3 + 2] += d.z * push; }
       A.geom.attributes.position.needsUpdate = true;
       B.geom.attributes.position.needsUpdate = true;
-      // война: быстрый бьёт медленного
-      if (mode === 'war' && !gameOver && A.hitCd <= 0 && B.hitCd <= 0) {
-        const va = A.avgVel(), vb = B.avgVel();
-        const rel = va.clone().sub(vb).length();
-        if (rel > 2.2) {
-          const victim = va.length() >= vb.length() ? B : A;
-          victim.hp -= 1;
-          victim.hitCd = 0.6;
-          A.hitCd = 0.6; B.hitCd = 0.6;
-          if (victim.hp <= 0) killJelly(victim);
-          updateHud();
-        }
-      }
     }
   }
 }
 
 
-// ---- режимы: песочница / война / сумо / техно / территория ----------------
-const MODES = ['sandbox', 'war', 'sumo', 'techno', 'territory'];
-const MODE_RU = { sandbox: 'песочница', war: 'война', sumo: 'сумо', techno: 'техно', territory: 'территория' };
+// ---- режимы: песочница / техно / территория --------------------------------
+const MODES = ['sandbox', 'techno', 'territory', 'play'];
+const MODE_RU = { sandbox: 'песочница', techno: 'техно', territory: 'территория', play: 'за желейку' };
 let mode = 'sandbox';
 let gameOver = null;
 let hudTimer = 0;
-const COLOR_NAMES = { 0xe8791f: 'оранжевые', 0x56a08a: 'мятные', 0x5fb0d2: 'голубые', 0xb07ac4: 'лиловые', 0xce5860: 'коралловые', 0xb0be54: 'лаймовые' };
-function nameOf(j) { return COLOR_NAMES[j.color] || 'желе'; }
+const keys = new Set();
+let player = null;
+let firstPerson = true;   // в «за желейку» — вид из глаз; V переключает
 
-// --- визуал: кольцо арены (сумо/техно) и свет в такт ------------------------
+// ---- список режимов (кнопки справа) ----------------------------------------
+const modesBox = document.getElementById('modes');
+const modeButtons = {};
+if (modesBox) {
+  for (const m of MODES) {
+    const b = document.createElement('button');
+    b.textContent = MODE_RU[m];
+    b.addEventListener('click', () => { switchMode(m); b.blur(); });
+    modesBox.appendChild(b);
+    modeButtons[m] = b;
+  }
+}
+function updateModeButtons() {
+  for (const m of MODES) if (modeButtons[m]) modeButtons[m].classList.toggle('on', m === mode);
+}
+function switchMode(m) {
+  if (!MODES.includes(m)) return;
+  if (m === mode && m !== 'territory') return;
+  if (m === 'territory' || mode === 'territory' || m === 'play') restartRoundWith(m);
+  else setMode(m);
+}
+
+// --- визуал: кольцо арены (техно) и свет в такт -----------------------------
 const arenaMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, side: THREE.DoubleSide });
 const arenaRing = new THREE.Mesh(new THREE.RingGeometry(0.955, 1.0, 96), arenaMat);
 arenaRing.rotation.x = -Math.PI / 2; arenaRing.position.y = 0.02; arenaRing.visible = false;
@@ -669,9 +741,7 @@ function cellCenter(i) {
   return _t3.set(((i % T_GRID) + 0.5) * T_CELL - T_HALF, 0, (Math.floor(i / T_GRID) + 0.5) * T_CELL - T_HALF);
 }
 
-// --- сумо и техно -----------------------------------------------------------
-let sumoR = 3.2;
-const SUMO_R0 = 3.2, SUMO_RMIN = 1.35;
+// --- техно -------------------------------------------------------------------
 const BPM = 128, BEAT = 60 / BPM;
 let technoT = 0, beat = 0;
 let terrT0 = 0;
@@ -686,9 +756,7 @@ function setMode(m) {
   mode = m;
   gameOver = null;
   stopVisuals();
-  for (const j of jellies) {
-    j.hp = 4; j.alive = true; j.hitCd = 0; j.attackTimer = 0.4 + Math.random() * 0.8;
-  }
+  for (const j of jellies) { j.alive = true; }
   if (m === 'territory') {
     terrT0 = t;
     terr.owner.fill(-1); terr.prog[0].fill(0); terr.prog[1].fill(0);
@@ -698,10 +766,9 @@ function setMode(m) {
   } else {
     jellies.forEach(j => { j.team = 0; });
   }
-  if (m === 'sumo') { sumoR = SUMO_R0; arenaRing.visible = true; arenaRing.material.color.set(0xffd27a); arenaRing.material.opacity = 0.4; }
   if (m === 'techno') { technoT = 0; beat = 0; arenaRing.visible = true; arenaRing.material.color.set(0x9be7ff); arenaRing.material.opacity = 0.25; }
   // расставляем
-  const R = m === 'sumo' ? 1.8 : (m === 'territory' ? 3.4 : (m === 'war' ? 2.6 : 1.8));
+  const R = m === 'territory' ? 3.4 : 1.8;
   jellies.forEach((j, i) => {
     let tx, tz;
     if (m === 'territory') {
@@ -715,7 +782,16 @@ function setMode(m) {
     const dx = tx - c.x, dz = tz - c.z;
     for (let k = 0; k < j.n * 3; k += 3) { j.pos[k] += dx; j.pos[k + 2] += dz; j.pos[k + 1] += 2.0; }
     j.vel.fill(0);
+    j.headT = 0; j.slapCd = 0;
   });
+  if (player) { player.mesh.visible = true; player.eyeGroup.visible = true; }
+  if (m !== 'play' && document.pointerLockElement) document.exitPointerLock();
+  player = m === 'play' ? (jellies[0] || null) : null;
+  orbit.target.set(0, 0.9, 0);
+  if (m === 'play') { orbit.dist = 6.5; orbit.phi = 1.5; if (player) { const c = player.centroid(); orbit.target.set(c.x, c.y + 0.6, c.z); if (player.facing) orbit.theta = Math.atan2(-player.facing.x, -player.facing.z); } }
+  applyView();
+  updateCamera();
+  updateModeButtons();
   updateHud();
 }
 
@@ -727,7 +803,7 @@ function restartRoundWith(m) {
 function restartRound() {
   for (const j of jellies) { scene.remove(j.mesh); scene.remove(j.eyeGroup); }
   jellies.length = 0;
-  const n = mode === 'sandbox' ? 3 : (mode === 'sumo' ? 5 : 6);
+  const n = mode === 'play' ? 4 : (mode === 'sandbox' ? 3 : 6);
   for (let i = 0; i < n; i++) {
     const a = (i / n) * Math.PI * 2;
     const col = mode === 'territory' ? T_COLORS[i % 2] : null;
@@ -736,33 +812,20 @@ function restartRound() {
   setMode(mode);
 }
 
-function killJelly(j) {
-  j.alive = false;
-  scene.remove(j.mesh);
-  scene.remove(j.eyeGroup);
-  const idx = jellies.indexOf(j);
-  if (idx >= 0) jellies.splice(idx, 1);
-  if (mode !== 'territory') {
-    const alive = jellies.filter(o => o.alive);
-    if (alive.length <= 1 && !gameOver) {
-      gameOver = `побеждают ${alive.length ? nameOf(alive[0]) : 'никто'}`;
-    }
-  }
-  updateHud();
-}
-
 function updateHud() {
   const el = document.getElementById('status');
   if (!el) return;
   if (mode === 'sandbox') { el.innerHTML = ''; return; }
+  if (mode === 'play') {
+    const locked = document.pointerLockElement === renderer.domElement;
+    el.innerHTML = `<b>за желейку</b> — ${firstPerson
+      ? `W/S — бег · A/D — стрейф · ←/→ — поворот · ${locked ? 'мышь захвачена (Esc — отпустить)' : 'клик — захватить мышь и рулить взглядом'} · space — прыжок/банихоп (держи)`
+      : 'WASD — бег · space — прыжок · мышь — камера'} · V — вид (${firstPerson ? 'от первого лица' : 'со стороны'})`;
+    return;
+  }
   const tail = ' · <span class="k">R</span> — заново';
   if (gameOver) { el.innerHTML = `<b>${gameOver}</b>${tail}`; return; }
-  if (mode === 'war') {
-    const parts = jellies.filter(j => j.alive).map(j => `<span style="color:#${j.color.toString(16).padStart(6, '0')}">${nameOf(j)} ${j.hp}</span>`);
-    el.innerHTML = `<b>война</b> — ${parts.join(' · ')}`;
-  } else if (mode === 'sumo') {
-    el.innerHTML = `<b>сумо</b> — круг ${sumoR.toFixed(1)} · осталось ${jellies.length}`;
-  } else if (mode === 'techno') {
+  if (mode === 'techno') {
     el.innerHTML = `<b>техно</b> — 128 bpm · такт ${beat}`;
   } else if (mode === 'territory') {
     const c = terrCounts(), total = T_GRID * T_GRID;
@@ -771,16 +834,36 @@ function updateHud() {
 }
 
 // --- пошаговая логика режимов (вызывается из loop) ----------------------------
+const _ev = new THREE.Vector3();
+function applyView() {
+  if (!player) return;
+  const show = !(mode === 'play' && firstPerson);
+  player.mesh.visible = show;
+  player.eyeGroup.visible = show;
+}
 function updateModes(dt) {
-  if (mode === 'sumo' && !gameOver) {
-    sumoR = Math.max(SUMO_RMIN, sumoR - dt * 0.07);
-    arenaRing.scale.set(sumoR, sumoR, 1);
-    for (const j of jellies.slice()) {
-      const c = j.centroid(tmp);
-      if (Math.hypot(c.x, c.z) > sumoR + 0.15) killJelly(j);
+  if (mode === 'play' && player && jellies.includes(player)) {
+    if (firstPerson) {
+      // камера в глазах желейки: позиция — между глаз, направление — из глаз
+      // (горизонталь по facing, наклон глаз + мышиный наклон через orbit.phi)
+      const e0 = player.eyes[0].position, e1 = player.eyes[1].position;
+      const emx = (e0.x + e1.x) / 2, emy = (e0.y + e1.y) / 2, emz = (e0.z + e1.z) / 2;
+      const c = player.centroid(_ev);
+      let ex = emx - c.x, ey = emy - c.y, ez = emz - c.z;
+      const el = Math.hypot(ex, ey, ez) || 1; ey /= el;
+      const sp = Math.sin(orbit.phi), cp = Math.cos(orbit.phi);
+      const fw = player.facing && (player.facing.x || player.facing.z) ? player.facing : { x: 0, z: 1 };
+      const dx = fw.x * sp, dz = fw.z * sp, dy = ey - cp;
+      camera.position.set(emx + dx * 0.15, emy + 0.03 + dy * 0.15, emz + dz * 0.15);
+      orbit.target.set(camera.position.x + dx, camera.position.y + dy, camera.position.z + dz);
+      camera.lookAt(orbit.target);
+    } else {
+      const c = player.centroid(tmp);
+      orbit.target.lerp(new THREE.Vector3(c.x, c.y + 0.6, c.z), 0.12);
+      updateCamera();
     }
-    if (jellies.length <= 1 && !gameOver) gameOver = `побеждают ${jellies.length ? nameOf(jellies[0]) : 'никто'}`;
-  } else if (mode === 'techno') {
+  }
+  if (mode === 'techno') {
     technoT += dt;
     const k = Math.min(1, technoT / BEAT);
     beatLight.intensity = 26 * (1 - k) * (1 - k);
@@ -868,6 +951,118 @@ function updateModes(dt) {
   }
   hudTimer -= dt;
   if (hudTimer <= 0) { hudTimer = 0.25; if (mode !== 'sandbox' && !gameOver) updateHud(); }
+}
+
+// ---- наказание за стойку на голове -----------------------------------------
+const _yhat = new THREE.Vector3(0, 1, 0);
+function punishHeads(dt) {
+  for (const j of jellies) {
+    if (j.slapCd > 0) j.slapCd -= dt;
+    if (j.up.y < -0.45) j.headT += dt; else j.headT = 0;
+    if (j.headT < 1.0 || j.slapCd > 0) continue;
+    j.headT = 0; j.slapCd = 1.3; j.slap++;
+    j.flash = 1;
+    // шлепок: подскок + вращательный импульс, чтобы встать обратно на ноги
+    const c = j.centroid(new THREE.Vector3());
+    const axis = new THREE.Vector3().crossVectors(j.up, _yhat);
+    let sin = axis.length();
+    let w;
+    if (sin < 0.05) { axis.set(1, 0, 0); sin = 0; w = 3.2; }
+    else { axis.multiplyScalar(1 / sin); w = 6.5 * (0.45 + sin); }
+    const wx = axis.x * w, wy = axis.y * w, wz = axis.z * w;
+    for (let i = 0; i < j.n; i++) {
+      const k = i * 3;
+      const rx = j.pos[k] - c.x, ry = j.pos[k + 1] - c.y, rz = j.pos[k + 2] - c.z;
+      j.vel[k]     += wy * rz - wz * ry;
+      j.vel[k + 1] += wz * rx - wx * rz + 3.2;
+      j.vel[k + 2] += wx * ry - wy * rx;
+    }
+  }
+}
+
+// ---- управление игроком в режиме «за желейку» -------------------------------
+const TURN_SPEED = 2.8;   // рад/с, стрелки ←/→ в первом лице
+function playerJump() {
+  if (!player || !player.grounded()) return false;
+  const now = performance.now() / 1000;
+  const chained = (now - player.landT) < 0.16;   // прыгнул сразу после приземления
+  for (let i = 0; i < player.n; i++) player.vel[i * 3 + 1] += 6.5;
+  if (chained) {
+    const fw = player.facing && (player.facing.x || player.facing.z) ? player.facing : { x: 0, z: 1 };
+    player.bhop = (player.bhop || 0) + 1;
+    const v = player.avgVel();
+    const hs = Math.hypot(v.x, v.z);
+    const BOOST_CAP = 9;   // потолок скорости банихопа, м/с
+    const boost = Math.max(0, Math.min(4.5, 2.2 + 0.35 * player.bhop, BOOST_CAP - hs));
+    for (let i = 0; i < player.n; i++) { player.vel[i * 3] += fw.x * boost; player.vel[i * 3 + 2] += fw.z * boost; }
+  } else {
+    player.bhop = 0;
+  }
+  player.jumpCd = 0.12;
+  return true;
+}
+function rotatePlayerY(j, ang) {
+  if (!ang) return;
+  const c = j.centroid(new THREE.Vector3());
+  const cs = Math.cos(ang), sn = Math.sin(ang);
+  for (let i = 0; i < j.n; i++) {
+    const k = i * 3;
+    const dx = j.pos[k] - c.x, dz = j.pos[k + 2] - c.z;
+    j.pos[k]     = c.x + dx * cs + dz * sn;
+    j.pos[k + 2] = c.z - dx * sn + dz * cs;
+    const vx = j.vel[k], vz = j.vel[k + 2];
+    j.vel[k]     = vx * cs + vz * sn;
+    j.vel[k + 2] = -vx * sn + vz * cs;
+  }
+}
+function updatePlayerInput(dt) {
+  if (mode !== 'play' || !player || !jellies.includes(player)) return;
+  const f = ((keys.has('KeyW') || keys.has('ArrowUp')) ? 1 : 0) - ((keys.has('KeyS') || keys.has('ArrowDown')) ? 1 : 0);
+  const strafe = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0);
+  const turnKey = (keys.has('ArrowRight') ? 1 : 0) - (keys.has('ArrowLeft') ? 1 : 0);
+  // приземление / банихоп
+  const gl = player.grounded();
+  if (gl && !player.wasGrounded) player.landT = performance.now() / 1000;
+  player.wasGrounded = gl;
+  if (player.jumpCd > 0) player.jumpCd -= dt;
+  if (keys.has('Space') && player.jumpCd <= 0) playerJump();
+  let dx = 0, dz = 0;
+  if (firstPerson) {
+    if (turnKey) rotatePlayerY(player, -turnKey * TURN_SPEED * dt);   // + угол вокруг Y = влево
+    const fw = player.facing && (player.facing.x || player.facing.z) ? player.facing : { x: 0, z: 1 };
+    const rx = -fw.z, rz = fw.x;      // вправо
+    dx = fw.x * f + rx * strafe; dz = fw.z * f + rz * strafe;
+    if (!dx && !dz) return;
+    const dl = Math.hypot(dx, dz) || 1; dx /= dl; dz /= dl;
+  } else {
+    if (!f && !strafe) return;
+    let fx = orbit.target.x - camera.position.x, fz = orbit.target.z - camera.position.z;
+    const L = Math.hypot(fx, fz) || 1; fx /= L; fz /= L;
+    const rx = -fz, rz = fx;      // вправо от камеры
+    dx = fx * f + rx * strafe; dz = fz * f + rz * strafe;
+    const dl = Math.hypot(dx, dz) || 1; dx /= dl; dz /= dl;
+  }
+  const acc = 20;
+  const gf = gl ? 1 : 0.03;   // в воздухе почти не разгоняемся — инерция, иначе разгон до космоса
+  for (let i = 0; i < player.n; i++) {
+    player.vel[i * 3]     += dx * acc * gf * dt;
+    player.vel[i * 3 + 2] += dz * acc * gf * dt;
+  }
+  // выравнивание: на бегу трение крутит тело через голову (колесом) — мягко
+  // подворачиваем верх обратно к вертикали, пока не кувырнулось совсем
+  const up = player.up;
+  if (up.y > -0.2) {
+    const c = player.centroid(tmp).clone();
+    const kU = 25;
+    const wx = -up.z * kU, wz = up.x * kU;
+    for (let i = 0; i < player.n; i++) {
+      const k = i * 3;
+      const rx = player.pos[k] - c.x, ry = player.pos[k + 1] - c.y, rz = player.pos[k + 2] - c.z;
+      player.vel[k]     += -wz * ry;
+      player.vel[k + 1] += wz * rx - wx * rz;
+      player.vel[k + 2] += wx * ry;
+    }
+  }
 }
 
 function pointerWorldXZ() {
@@ -995,42 +1190,22 @@ function loop() {
   lastNow = now;
   t += dt;
   updateToys(dt);
+  updatePlayerInput(dt);
+  punishHeads(dt);
   for (const j of jellies) {
     if (!j.alive) continue;
-    if (j.hitCd > 0) j.hitCd -= dt;
-    if ((mode === 'war' || mode === 'sumo') && !gameOver) {
-      // война: прыгает в сторону ближайшего соседа
-      j.attackTimer -= dt;
-      if (j.attackTimer <= 0 && j.grab < 0) {
-        j.attackTimer = 0.45 + Math.random() * 0.45;
-        let best = null, bd = 1e9;
-        const c = j.centroid(tmp).clone();
-        for (const o of jellies) {
-          if (o === j || !o.alive) continue;
-          const oc = o.centroid(new THREE.Vector3());
-          const dd = oc.distanceTo(c);
-          if (dd < bd) { bd = dd; best = oc; }
-        }
-        if (best) {
-          const dir = best.clone().sub(c); dir.y = 0;
-          const L = dir.length() || 1; dir.multiplyScalar(1 / L);
-          for (let i = 0; i < j.n; i++) {
-            j.vel[i * 3] += dir.x * 4.2;
-            j.vel[i * 3 + 1] += 3.4 + Math.random() * 0.6;
-            j.vel[i * 3 + 2] += dir.z * 4.2;
-          }
-        }
-      }
-    } else if (j.grab < 0) {
+    if (j.grab < 0 && !(mode === 'play' && j === player)) {
       // характер: иногда подпрыгивает сам
       j.hopTimer -= dt;
       if (j.hopTimer <= 0) {
         j.hopTimer = 2.0 + Math.random() * 4.0;
-        const up = 3.2 + Math.random() * 1.6;
-        for (let i = 0; i < j.n; i++) {
-          j.vel[i * 3] += (Math.random() - 0.5) * 0.8;
-          j.vel[i * 3 + 1] += up;
-          j.vel[i * 3 + 2] += (Math.random() - 0.5) * 0.8;
+        if (j.grounded()) {
+          const up = 3.2 + Math.random() * 1.6;
+          for (let i = 0; i < j.n; i++) {
+            j.vel[i * 3] += (Math.random() - 0.5) * 0.8;
+            j.vel[i * 3 + 1] += up;
+            j.vel[i * 3 + 2] += (Math.random() - 0.5) * 0.8;
+          }
         }
       }
     }
@@ -1044,4 +1219,4 @@ function loop() {
 loop();
 
 // отладочный доступ из консоли
-window.__jelly = { jellies, addJelly, toys, addToy, clearToys, scene, camera, orbit, setMode, restartRound, restartRoundWith, get mode() { return mode; }, get gameOver() { return gameOver; }, terr, get sumoR() { return sumoR; }, get beat() { return beat; } };
+window.__jelly = { jellies, addJelly, toys, addToy, clearToys, scene, camera, orbit, setMode, restartRound, restartRoundWith, get mode() { return mode; }, get gameOver() { return gameOver; }, terr, get beat() { return beat; }, get player() { return player; }, switchMode };
